@@ -134,10 +134,12 @@ pipeline {
                     docker pull "${DOCKER_NAMESPACE}/database:latest"
 
                     echo "== Starting MySQL =="
+                    # The host already has a MySQL service on 127.0.0.1:3306, so bind
+                    # the container to the alternate loopback address on the same port.
                     docker run -d \
                       --name mysql \
                       --network "${DOCKER_NETWORK}" \
-                      -p 3306:3306 \
+                      -p 127.0.0.2:3306:3306 \
                       -e MYSQL_ROOT_PASSWORD=root \
                       -e MYSQL_DATABASE=test_db \
                       "${DOCKER_NAMESPACE}/database:latest"
