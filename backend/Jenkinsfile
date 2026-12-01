@@ -3,15 +3,20 @@ pipeline {
 
     options {
         timestamps()
-        timeout(time: 30, unit: 'MINUTES')
+        timeout(time: 45, unit: 'MINUTES')
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10'))
     }
 
     environment {
         BACKEND_DIR = 'backend/backend'
-        // Keep Maven output CI-friendly; wrapper downloads are cached in .mvn/wrapper
+        FRONTEND_DIR = 'frontend'
         MAVEN_CLI_OPTS = '-B -ntp'
+
+        // Docker Hub credential created in Jenkins (username/password or token).
+        DOCKER_CREDENTIALS_ID = '510efe4e-d4c0-4807-9359-ef529688cfd3'
+        DOCKER_NAMESPACE = 'ameen636'
+        DOCKER_NETWORK = 'devops-net'
     }
 
     stages {
@@ -27,10 +32,12 @@ pipeline {
                     sh '''
                         set -e
                         echo "== Java =="
-                        java -version || true
+                        java -version
                         echo "== Maven Wrapper =="
                         chmod +x mvnw
                         ./mvnw -v
+                        echo "== Docker =="
+                        docker version --format '{{.Server.Version}}'
                     '''
                 }
             }
@@ -67,23 +74,182 @@ pipeline {
             }
         }
 
-        stage('Archive Artifacts') {
+        stage('Docker Build') {
             steps {
-                dir(env.BACKEND_DIR) {
-                    archiveArtifacts artifacts: 'target/*.jar', fingerprint: true, onlyIfSuccessful: true
+                sh '''
+                    set -e
+                    echo "== Building backend image =="
+                    docker build \
+                      -t backend-app:latest \
+                      -t "${DOCKER_NAMESPACE}/backend-app:latest" \
+                      "${BACKEND_DIR}"
+
+                    echo "== Building frontend image =="
+                    docker build \
+                      -t frontend-app:latest \
+                      -t "${DOCKER_NAMESPACE}/frontend-app:latest" \
+                      "${FRONTEND_DIR}"
+
+                    echo "== Building database image =="
+                    docker build \
+                      -t database:latest \
+                      -t "${DOCKER_NAMESPACE}/database:latest" \
+                      database
+                '''
+            }
+        }
+
+        stage('Docker Login & Push') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: env.DOCKER_CREDENTIALS_ID,
+                    usernameVariable: 'DOCKER_USERNAME',
+                    passwordVariable: 'DOCKER_PASSWORD'
+                )]) {
+                    sh '''
+                        set -e
+                        echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+
+                        docker push "${DOCKER_NAMESPACE}/database:latest"
+                        docker push "${DOCKER_NAMESPACE}/backend-app:latest"
+                        docker push "${DOCKER_NAMESPACE}/frontend-app:latest"
+                    '''
                 }
+            }
+        }
+
+        stage('Deploy MySQL') {
+            steps {
+                sh '''
+                    set -e
+                    docker network inspect "${DOCKER_NETWORK}" >/dev/null 2>&1 || docker network create "${DOCKER_NETWORK}"
+
+                    echo "== Removing previous MySQL container =="
+                    docker rm -f mysql 2>/dev/null || true
+
+                    echo "== Pulling published database image =="
+                    docker pull "${DOCKER_NAMESPACE}/database:latest"
+
+                    echo "== Starting MySQL =="
+                    docker run -d \
+                      --name mysql \
+                      --network "${DOCKER_NETWORK}" \
+                      -p 3306:3306 \
+                      -e MYSQL_ROOT_PASSWORD=root \
+                      -e MYSQL_DATABASE=test_db \
+                      "${DOCKER_NAMESPACE}/database:latest"
+
+                    echo "== Waiting for MySQL readiness =="
+                    for i in $(seq 1 60); do
+                      if docker exec mysql mysqladmin ping -h 127.0.0.1 -uroot -proot --silent 2>/dev/null; then
+                        echo "MySQL is ready"
+                        exit 0
+                      fi
+                      sleep 2
+                    done
+
+                    echo "MySQL did not become ready"
+                    docker logs mysql
+                    exit 1
+                '''
+            }
+        }
+
+        stage('Deploy Backend') {
+            steps {
+                sh '''
+                    set -e
+                    echo "== Removing previous backend container =="
+                    docker rm -f backend-app 2>/dev/null || true
+
+                    echo "== Pulling published backend image =="
+                    docker pull "${DOCKER_NAMESPACE}/backend-app:latest"
+
+                    echo "== Starting backend =="
+                    docker run -d \
+                      --name backend-app \
+                      --network "${DOCKER_NETWORK}" \
+                      -p 8081:8080 \
+                      -e SPRING_DATASOURCE_URL="jdbc:mysql://mysql:3306/test_db?createDatabaseIfNotExist=true" \
+                      -e SPRING_DATASOURCE_USERNAME=root \
+                      -e SPRING_DATASOURCE_PASSWORD=root \
+                      "${DOCKER_NAMESPACE}/backend-app:latest"
+
+                    echo "== Waiting for Spring Boot startup =="
+                    for i in $(seq 1 60); do
+                      if docker logs backend-app 2>&1 | grep -q "Started BackendApplication"; then
+                        echo "Backend application started"
+                        exit 0
+                      fi
+                      sleep 2
+                    done
+
+                    echo "Backend did not start"
+                    docker logs backend-app
+                    exit 1
+                '''
+            }
+        }
+
+        stage('Deploy Frontend') {
+            steps {
+                sh '''
+                    set -e
+                    echo "== Removing previous frontend container =="
+                    docker rm -f frontend-app 2>/dev/null || true
+
+                    echo "== Pulling published frontend image =="
+                    docker pull "${DOCKER_NAMESPACE}/frontend-app:latest"
+
+                    echo "== Starting frontend =="
+                    docker run -d \
+                      --name frontend-app \
+                      --network "${DOCKER_NETWORK}" \
+                      -p 4200:80 \
+                      "${DOCKER_NAMESPACE}/frontend-app:latest"
+
+                    echo "== Waiting for nginx =="
+                    for i in $(seq 1 30); do
+                      if docker exec frontend-app wget -qO- http://127.0.0.1 >/dev/null 2>&1; then
+                        echo "Frontend is serving requests"
+                        exit 0
+                      fi
+                      sleep 2
+                    done
+
+                    echo "Frontend did not become ready"
+                    docker logs frontend-app
+                    exit 1
+                '''
+            }
+        }
+
+        stage('Verify Deployment') {
+            steps {
+                sh '''
+                    set -e
+                    echo "== docker ps =="
+                    docker ps
+
+                    echo "== backend logs =="
+                    docker logs --tail 80 backend-app
+
+                    echo "== frontend logs =="
+                    docker logs --tail 40 frontend-app
+                '''
             }
         }
     }
 
     post {
         success {
-            echo 'Backend pipeline completed successfully.'
+            echo 'CD pipeline completed successfully: images pushed and containers running.'
         }
         failure {
-            echo 'Backend pipeline failed. Check stage logs and test reports for details.'
+            echo 'CD pipeline failed. Check the failing stage above.'
         }
         always {
+            sh 'docker logout >/dev/null 2>&1 || true'
             cleanWs(cleanWhenNotBuilt: false, deleteDirs: true, disableDeferredWipeout: true)
         }
     }
