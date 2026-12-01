@@ -113,9 +113,24 @@ pipeline {
                         DOCKER_LOGIN_USERNAME=$(printf '%s' "$DOCKER_USERNAME" | tr '[:upper:]' '[:lower:]')
                         printf '%s' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_LOGIN_USERNAME" --password-stdin
 
-                        docker push "${DOCKER_NAMESPACE}/database:latest"
-                        docker push "${DOCKER_NAMESPACE}/backend-app:latest"
-                        docker push "${DOCKER_NAMESPACE}/frontend-app:latest"
+                        push_with_retry() {
+                            local image="$1"
+                            local attempt
+                            for attempt in 1 2 3 4 5; do
+                                echo "== Pushing ${image} (attempt ${attempt}/5) =="
+                                if docker push "${image}"; then
+                                    return 0
+                                fi
+                                echo "Push failed for ${image}; retrying in 10s..."
+                                sleep 10
+                            done
+                            echo "Push failed for ${image} after 5 attempts"
+                            return 1
+                        }
+
+                        push_with_retry "${DOCKER_NAMESPACE}/database:latest"
+                        push_with_retry "${DOCKER_NAMESPACE}/backend-app:latest"
+                        push_with_retry "${DOCKER_NAMESPACE}/frontend-app:latest"
                     '''
                 }
             }
