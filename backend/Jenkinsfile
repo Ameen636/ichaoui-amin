@@ -130,10 +130,9 @@ pipeline {
                     echo "== Removing previous MySQL container =="
                     docker rm -f mysql 2>/dev/null || true
 
-                    echo "== Pulling published database image =="
-                    docker pull "${DOCKER_NAMESPACE}/database:latest"
-
-                    echo "== Starting MySQL =="
+                    echo "== Starting MySQL from locally built image =="
+                    # The image was built and pushed in earlier stages; deploying the
+                    # local tag avoids a redundant registry pull on every build.
                     # The host already has a MySQL service on 127.0.0.1:3306, so bind
                     # the container to the alternate loopback address on the same port.
                     docker run -d \
@@ -142,7 +141,7 @@ pipeline {
                       -p 127.0.0.2:3306:3306 \
                       -e MYSQL_ROOT_PASSWORD=root \
                       -e MYSQL_DATABASE=test_db \
-                      "${DOCKER_NAMESPACE}/database:latest"
+                      database:latest
 
                     echo "== Waiting for MySQL readiness =="
                     for i in $(seq 1 60); do
@@ -167,10 +166,7 @@ pipeline {
                     echo "== Removing previous backend container =="
                     docker rm -f backend-app 2>/dev/null || true
 
-                    echo "== Pulling published backend image =="
-                    docker pull "${DOCKER_NAMESPACE}/backend-app:latest"
-
-                    echo "== Starting backend =="
+                    echo "== Starting backend from locally built image =="
                     docker run -d \
                       --name backend-app \
                       --network "${DOCKER_NETWORK}" \
@@ -178,7 +174,7 @@ pipeline {
                       -e SPRING_DATASOURCE_URL="jdbc:mysql://mysql:3306/test_db?createDatabaseIfNotExist=true" \
                       -e SPRING_DATASOURCE_USERNAME=root \
                       -e SPRING_DATASOURCE_PASSWORD=root \
-                      "${DOCKER_NAMESPACE}/backend-app:latest"
+                      backend-app:latest
 
                     echo "== Waiting for Spring Boot startup =="
                     for i in $(seq 1 60); do
@@ -203,15 +199,12 @@ pipeline {
                     echo "== Removing previous frontend container =="
                     docker rm -f frontend-app 2>/dev/null || true
 
-                    echo "== Pulling published frontend image =="
-                    docker pull "${DOCKER_NAMESPACE}/frontend-app:latest"
-
-                    echo "== Starting frontend =="
+                    echo "== Starting frontend from locally built image =="
                     docker run -d \
                       --name frontend-app \
                       --network "${DOCKER_NETWORK}" \
                       -p 4200:80 \
-                      "${DOCKER_NAMESPACE}/frontend-app:latest"
+                      frontend-app:latest
 
                     echo "== Waiting for nginx =="
                     for i in $(seq 1 30); do
