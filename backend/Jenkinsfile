@@ -108,7 +108,10 @@ pipeline {
                 )]) {
                     sh '''
                         set -e
-                        echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+                        # Docker Hub IDs are case-insensitive for repositories but the
+                        # registry login endpoint expects the canonical lowercase ID.
+                        DOCKER_LOGIN_USERNAME=$(printf '%s' "$DOCKER_USERNAME" | tr '[:upper:]' '[:lower:]')
+                        printf '%s' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_LOGIN_USERNAME" --password-stdin
 
                         docker push "${DOCKER_NAMESPACE}/database:latest"
                         docker push "${DOCKER_NAMESPACE}/backend-app:latest"
