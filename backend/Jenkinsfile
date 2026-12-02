@@ -66,6 +66,22 @@ pipeline {
             }
         }
 
+        stage('SonarQube Analysis') {
+            steps {
+                dir(env.BACKEND_DIR) {
+                    sh 'mvn clean verify sonar:sonar'
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                dir(env.BACKEND_DIR) {
+                    sh 'mvn sonar:qualitygate'
+                }
+            }
+        }
+
         stage('Package') {
             steps {
                 dir(env.BACKEND_DIR) {
