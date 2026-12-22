@@ -2,6 +2,9 @@ package tn.esprit.backend.controller;
 
 import lombok.AllArgsConstructor;
 import org.springframework.web.bind.annotation.*;
+import tn.esprit.backend.dto.ProjetDTO;
+import tn.esprit.backend.dto.ProjetDetailleDTO;
+import tn.esprit.backend.entity.Projet;
 import tn.esprit.backend.entity.ProjetDetaille;
 import tn.esprit.backend.service.IProjetDetailleService;
 
@@ -10,19 +13,19 @@ import java.util.List;
 @RestController
 @RequestMapping("/projet-detaille")
 @AllArgsConstructor
-@CrossOrigin("*")
+@CrossOrigin(origins = "http://localhost:4200")
 public class ProjetDetailleController {
 
     IProjetDetailleService projetDetailleService;
 
     @PostMapping("/add")
-    public ProjetDetaille addProjetDetaille(@RequestBody ProjetDetaille projetDetaille) {
-        return projetDetailleService.addProjetDetaille(projetDetaille);
+    public ProjetDetaille addProjetDetaille(@RequestBody ProjetDetailleDTO projetDetailleDto) {
+        return projetDetailleService.addProjetDetaille(toEntity(projetDetailleDto));
     }
 
     @PutMapping("/update")
-    public ProjetDetaille updateProjetDetaille(@RequestBody ProjetDetaille projetDetaille) {
-        return projetDetailleService.updateProjetDetaille(projetDetaille);
+    public ProjetDetaille updateProjetDetaille(@RequestBody ProjetDetailleDTO projetDetailleDto) {
+        return projetDetailleService.updateProjetDetaille(toEntity(projetDetailleDto));
     }
 
     @DeleteMapping("/delete/{id}")
@@ -40,13 +43,27 @@ public class ProjetDetailleController {
         return projetDetailleService.getAllProjetsDetailles();
     }
 
-    @GetMapping("/by-projet/{projetId}")
-    public List<ProjetDetaille> getProjetDetaillesByProjet(@PathVariable Long projetId) {
-        return projetDetailleService.getProjetDetaillesByProjet(projetId);
+    private ProjetDetaille toEntity(ProjetDetailleDTO dto) {
+        if (dto == null) {
+            return null;
+        }
+        ProjetDetaille entity = new ProjetDetaille();
+        entity.setId(dto.getId());
+        entity.setDescription(dto.getDescription());
+        entity.setTechnologie(dto.getTechnologie());
+        entity.setCoutProvisoire(dto.getCoutProvisoire());
+        entity.setDateDebut(dto.getDateDebut());
+        entity.setProjet(toProjet(dto.getProjet()));
+        return entity;
     }
 
-    @PutMapping("/assign-projet/{projetDetailleId}/{projetId}")
-    public ProjetDetaille assignProjetDetailleToProjet(@PathVariable Long projetDetailleId, @PathVariable Long projetId) {
-        return projetDetailleService.assignProjetDetailleToProjet(projetDetailleId, projetId);
+    private Projet toProjet(ProjetDTO dto) {
+        if (dto == null) {
+            return null;
+        }
+        Projet entity = new Projet();
+        entity.setId(dto.getId());
+        entity.setSujet(dto.getSujet());
+        return entity;
     }
 }

@@ -80,7 +80,22 @@ pipeline {
             steps {
                 dir(env.BACKEND_DIR) {
                     withSonarQubeEnv('sonar') {
-                        sh './mvnw ${MAVEN_CLI_OPTS} sonar:qualitygate'
+                        sh '''
+                          set -e
+                          TASK_URL=$(grep ceTaskUrl target/sonar/report-task.txt | cut -d= -f2-)
+                          echo "SonarQube task: $TASK_URL"
+                          for i in $(seq 1 60); do
+                            STATUS=$(curl -s -u "$SONAR_AUTH_TOKEN:" "$TASK_URL" | python3 -c "import sys,json; print(json.load(sys.stdin)['task']['status'])")
+                            echo "Analysis status: $STATUS"
+                            if [ "$STATUS" = "SUCCESS" ]; then break; fi
+                            if [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "CANCELED" ]; then echo "SonarQube analysis $STATUS"; exit 1; fi
+                            sleep 5
+                          done
+                          ANALYSIS_ID=$(curl -s -u "$SONAR_AUTH_TOKEN:" "$TASK_URL" | python3 -c "import sys,json; print(json.load(sys.stdin)['task']['analysisId'])")
+                          GATE=$(curl -s -u "$SONAR_AUTH_TOKEN:" "$SONAR_HOST_URL/api/qualitygates/project_status?analysisId=$ANALYSIS_ID" | python3 -c "import sys,json; print(json.load(sys.stdin)['projectStatus']['status'])")
+                          echo "Quality Gate: $GATE"
+                          if [ "$GATE" != "OK" ]; then echo "Quality Gate failed: $GATE"; exit 1; fi
+                        '''
                     }
                 }
             }
