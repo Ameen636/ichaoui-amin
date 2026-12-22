@@ -69,7 +69,9 @@ pipeline {
         stage('SonarQube Analysis') {
             steps {
                 dir(env.BACKEND_DIR) {
-                    sh 'mvn clean verify sonar:sonar'
+                    withSonarQubeEnv('sonar') {
+                        sh './mvnw ${MAVEN_CLI_OPTS} clean verify sonar:sonar'
+                    }
                 }
             }
         }
@@ -77,7 +79,9 @@ pipeline {
         stage('Quality Gate') {
             steps {
                 dir(env.BACKEND_DIR) {
-                    sh 'mvn sonar:qualitygate'
+                    withSonarQubeEnv('sonar') {
+                        sh './mvnw ${MAVEN_CLI_OPTS} sonar:qualitygate'
+                    }
                 }
             }
         }
