@@ -1,0 +1,1143 @@
+Déployer une application Spring Boot, Angular et MySQL avec des
+manifestes
+
+Atelier 2 guidé Kubernetes : déployer une application
+Spring Boot, Angular et MySQL avec des manifestes
+Durée : 2 h 30 à 3 h (rendu inclus) | Niveau : Débutant à intermédiaire | Format : pas à pas, à suivre dans l'ordre
+Cet atelier fait suite à l'atelier 1. Vous passez des commandes impératives aux fichiers manifestes YAML et vous déployez
+une application à trois couches : base de données MySQL, API Spring Boot et interface Angular.
+Toutes les ressources sont créées dans le namespace devops .
+Rendu : cet atelier est évalué. Au fil des parties, des encadrés violets « Capture n°X » indiquent les captures d'écran à
+conserver. Le détail du livrable (archive des manifestes, rapport PDF, observations et grille d'évaluation) se trouve dans la
+partie 10. Prenez connaissance de cette partie avant de commencer.
+
+Objectifs
+• Écrire et appliquer des manifestes : Namespace, Secret, ConfigMap, PersistentVolume, PersistentVolumeClaim,
+Deployment et Service
+• Séparer la configuration (ConfigMap), les données sensibles (Secret) et le code (image)
+• Persister les données MySQL avec un PV et un PVC
+• Faire communiquer les composants par leur nom de Service (DNS interne)
+• Exposer le frontend avec un Service NodePort et tester l'application complète
+• Vérifier la persistance des données et recharger une configuration modifiée
+
+Architecture cible
+Navigateur
+
+|
+|
+
+| http://localhost:30080
+| http://localhost:30081/api
+
+v
+v
+
+[ Service frontend : NodePort 30080 ] [ Service spring-backend : NodePort 30081 ]
+
+v
+v
+
+[ Deployment frontend : 2 Pods Angular ] [ Deployment spring-backend : 2 Pods ]
+
+<-- ConfigMap backend-config + Secret mysql-secret
+
+| jdbc:mysql://mysql:3306/appdb
+
+v
+
+[ Service mysql : ClusterIP 3306 ]
+
+v
+
+[ Deployment mysql : 1 Pod ]
+
+<-- ConfigMap mysql-config + Secret mysql-secret
+
+v
+
+[ PVC mysql-pvc ] ---> [ PV mysql-pv : hostPath /mnt/data/mysql
+
+Le frontend Angular s'exécute dans le navigateur : c'est lui qui appelle l'API Spring par le NodePort du backend. Seule la base
+de données reste interne au cluster.
+Ressource
+
+Rôle dans l'atelier
+
+Namespace
+
+Isole toutes les ressources de l'application
+
+Secret mysql-secret
+
+Mots de passe et nom d'utilisateur MySQL, partagés par MySQL et Spring
+
+ConfigMap mysql-config
+
+Nom de la base de données
+
+ConfigMap backend-config
+
+URL JDBC et options Spring
+
+PV et PVC
+
+Stockage durable pour /var/lib/mysql
+
+PV et PVC
+
+Stockage durable pour /var/lib/mysql
+
+Deployment x3
+
+MySQL (1 réplica), Spring (2 réplicas), Angular (2 réplicas)
+
+Service x3
+
+mysql en ClusterIP, spring-backend en NodePort 30081, frontend en NodePort 30080
+
+Prérequis
+• Un cluster local actif : Minikube, kind ou Docker Desktop (Kubernetes activé), et kubectl
+• Docker installé pour construire les images
+• Le code source de votre application : projet Spring Boot (Maven, Java 17) avec une API sous le préfixe /api, et projet
+Angular
+• Un éditeur de texte (VS Code par exemple) pour créer les fichiers YAML
+Trois hypothèses sur l'application : (1) l'API Spring répond sous le chemin /api/... ; (2) le frontend Angular appelle
+l'API à l'adresse http://localhost:30081/api (par exemple apiUrl dans le fichier d'environnement) ; (3) Spring
+autorise les requêtes venant de http://localhost:30080 (CORS), par exemple avec @CrossOrigin(origins =
+"http://localhost:30080") sur les contrôleurs. Adaptez si votre application est différente, puis reconstruisez les
+images.
+Vérification :
+kubectl get nodes
+
+docker version
+
+Résultat attendu : un nœud Ready et les versions client et serveur de Docker.
+
+Partie 1 : Construire les images et les rendre disponibles au cluster
+Si votre enseignant vous fournit des images déjà publiées dans un registre, remplacez simplement le nom des images dans
+les manifestes et passez à la partie 2.
+
+1.1 Dockerfile du backend Spring Boot
+À la racine du projet Spring, créez un fichier Dockerfile :
+
+📄 Dockerfile (projet Spring)
+FROM maven:3.9-eclipse-temurin-17 AS build
+
+WORKDIR /app
+
+COPY pom.xml .
+
+RUN mvn -q dependency:go-offline
+
+COPY src ./src
+
+RUN mvn -q package -DskipTests
+
+FROM eclipse-temurin:17-jre
+
+WORKDIR /app
+
+COPY --from=build /app/target/*.jar app.jar
+
+EXPOSE 8080
+
+ENTRYPOINT ["java", "-jar", "app.jar"]
+
+1.2 Dockerfile du frontend Angular
+À la racine du projet Angular, créez un fichier Dockerfile. Le conteneur exécute directement le serveur de développement
+Angular (ng serve) : un choix simple pour un atelier, qui n'est pas destiné à la production.
+
+📄 Dockerfile (projet Angular)
+FROM node:20-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+
+RUN npm ci
+
+COPY . .
+
+EXPOSE 4200
+
+CMD ["npx", "ng", "serve", "--host", "0.0.0.0", "--port", "4200"]
+
+À retenir : l'option --host 0.0.0.0 est indispensable : sans elle, le serveur n'écoute que sur localhost à l'intérieur
+du conteneur et reste inaccessible depuis le Service.
+
+1.3 Construire les images
+docker build -t spring-backend:1.0 <chemin-du-projet-spring>
+
+docker build -t angular-frontend:1.0 <chemin-du-projet-angular>
+
+docker images | grep -E "spring-backend|angular-frontend"
+
+1.4 Rendre les images visibles par le cluster
+Les images sont locales, le cluster doit pouvoir les trouver. Selon votre environnement :
+Minikube :
+minikube image load spring-backend:1.0
+
+minikube image load angular-frontend:1.0
+
+kind :
+kind load docker-image spring-backend:1.0
+
+kind load docker-image angular-frontend:1.0
+
+Docker Desktop (Kubernetes standard) : rien à faire, le cluster utilise les images locales de Docker.
+À retenir : les manifestes utiliseront imagePullPolicy: IfNotPresent : Kubernetes n'essaie pas de télécharger
+une image qu'il possède déjà localement.
+
+Partie 2 : Préparer le dossier de travail et le namespace
+mkdir -p k8s-app/mysql k8s-app/backend k8s-app/frontend
+
+cd k8s-app
+
+Vous allez créer un dossier par composant. Structure finale :
+k8s-app/
+
+namespace.yaml
+
+mysql/
+secret.yaml configmap.yaml pv.yaml pvc.yaml
+backend/
+configmap.yaml deployment.yaml service.yaml
+
+frontend/
+deployment.yaml service.yaml
+
+deployment.yaml
+
+service.yaml
+
+
+📄 namespace.yaml
+apiVersion: v1
+
+kind: Namespace
+
+metadata:
+
+name: devops
+
+kubectl apply -f namespace.yaml
+
+kubectl get namespaces
+
+Résultat attendu : namespace/devops created, ou unchanged s'il existait déjà. Le namespace apparaît avec le
+statut Active.
+
+À retenir : un manifeste YAML contient toujours apiVersion, kind, metadata et le plus souvent spec. kubectl
+apply -f est idempotent : on peut le relancer sans danger, il ne modifie que ce qui a changé.
+
+Partie 3 : La base de données MySQL
+
+3.1 Le Secret
+Il contient les identifiants. Avec stringData, vous écrivez les valeurs en clair et Kubernetes les stocke encodées en base64.
+
+📄 mysql/secret.yaml
+apiVersion: v1
+
+kind: Secret
+
+metadata:
+
+name: mysql-secret
+
+namespace: devops
+
+type: Opaque
+
+stringData:
+
+MYSQL_ROOT_PASSWORD: "RootPass123"
+
+MYSQL_USER: "appuser"
+
+MYSQL_PASSWORD: "AppPass123"
+
+Bonne pratique : ces mots de passe sont des exemples d'atelier. En réalité, on ne versionne jamais un Secret en clair
+dans Git.
+
+3.2 La ConfigMap
+
+📄 mysql/configmap.yaml
+apiVersion: v1
+
+kind: ConfigMap
+
+metadata:
+
+name: mysql-config
+
+namespace: devops
+
+data:
+
+MYSQL_DATABASE: "appdb"
+
+3.3 Le PersistentVolume et le PersistentVolumeClaim
+Le PV représente un espace de stockage dans le cluster (ici un dossier du nœud). Le PVC est la demande de stockage faite
+par l'application. Kubernetes associe les deux lorsque la classe de stockage, le mode d'accès et la taille sont compatibles.
+
+📄 mysql/pv.yaml
+apiVersion: v1
+
+kind: PersistentVolume
+
+metadata:
+
+name: mysql-pv
+
+labels:
+
+type: local
+
+spec:
+
+storageClassName: manual
+
+capacity:
+
+storage: 1Gi
+
+accessModes:
+
+- ReadWriteOnce
+
+persistentVolumeReclaimPolicy: Retain
+
+hostPath:
+
+path: /mnt/data/mysql
+
+type: DirectoryOrCreate
+
+📄 mysql/pvc.yaml
+apiVersion: v1
+
+kind: PersistentVolumeClaim
+
+metadata:
+
+name: mysql-pvc
+
+namespace: devops
+
+spec:
+
+storageClassName: manual
+
+accessModes:
+
+- ReadWriteOnce
+
+resources:
+
+requests:
+
+storage: 1Gi
+
+Appliquez ces quatre fichiers puis observez :
+
+pp q
+
+q
+
+p
+
+kubectl apply -f mysql/secret.yaml -f mysql/configmap.yaml -f mysql/pv.yaml -f mysql/pvc.yaml
+
+kubectl get pv,pvc -n devops
+
+Résultat attendu : le PV et le PVC affichent tous les deux le statut Bound. Le PVC référence le volume mysql-pv dans
+la colonne VOLUME.
+
+📸 Capture n°1 pour le rendu : kubectl get pv,pvc -n devops montrant le PV et le PVC au statut Bound.
+À retenir : le PV n'appartient à aucun namespace (il est global au cluster), alors que le PVC est dans devops. Le
+hostPath convient à un cluster local d'apprentissage, jamais à la production.
+
+3.4 Le Deployment MySQL
+Points à noter : envFrom injecte toutes les clés de la ConfigMap et du Secret comme variables d'environnement ; la stratégie
+Recreate évite que deux Pods MySQL utilisent le même volume lors d'une mise à jour ; le volume est monté dans /var/
+lib/mysql.
+
+📄 mysql/deployment.yaml
+apiVersion: apps/v1
+
+kind: Deployment
+
+metadata:
+
+name: mysql
+
+namespace: devops
+
+labels:
+
+app: mysql
+
+spec:
+
+replicas: 1
+
+strategy:
+
+type: Recreate
+
+selector:
+
+matchLabels:
+
+app: mysql
+
+template:
+
+metadata:
+
+labels:
+
+app: mysql
+
+spec:
+
+containers:
+
+- name: mysql
+
+image: mysql:8.0
+
+ports:
+
+- containerPort: 3306
+
+envFrom:
+
+- configMapRef:
+
+name: mysql-config
+
+- secretRef:
+
+name: mysql-secret
+
+readinessProbe:
+
+tcpSocket:
+
+port: 3306
+
+initialDelaySeconds: 20
+
+periodSeconds: 10
+
+volumeMounts:
+
+- name: mysql-data
+
+mountPath: /var/lib/mysql
+
+volumes:
+
+- name: mysql-data
+
+persistentVolumeClaim:
+
+claimName: mysql-pvc
+
+3.5 Le Service MySQL
+Le type par défaut est ClusterIP : MySQL n'est joignable que depuis l'intérieur du cluster, ce qui est voulu. Le nom du Service,
+mysql, devient le nom d'hôte DNS utilisé par Spring.
+
+📄 mysql/service.yaml
+
+apiVersion: v1
+
+kind: Service
+
+metadata:
+
+name: mysql
+
+namespace: devops
+
+spec:
+
+selector:
+
+app: mysql
+
+ports:
+
+- port: 3306
+
+targetPort: 3306
+
+kubectl apply -f mysql/deployment.yaml -f mysql/service.yaml
+
+kubectl rollout status deployment/mysql -n devops
+
+kubectl get pods,svc,endpoints -n devops
+
+Résultat attendu : le Pod mysql-... passe à 1/1 Running (compter environ 30 secondes à 1 minute). Le Service
+mysql a un endpoint, l'IP du Pod.
+
+3.6 Vérifier MySQL
+kubectl logs deployment/mysql -n devops --tail=5
+
+kubectl exec deployment/mysql -n devops -- sh -c 'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" appdb -e "SHO
+
+Ce que vous voyez : les dernières lignes de logs indiquent que MySQL est prêt à accepter des connexions, et la liste
+des bases contient appdb. Un avertissement sur l'usage d'un mot de passe en ligne de commande est normal.
+
+À retenir : les variables $MYSQL_USER et $MYSQL_PASSWORD existent dans le conteneur grâce au Secret. Vous n'avez
+saisi aucun mot de passe : c'est le rôle du Secret.
+
+Partie 4 : Le backend Spring Boot
+4.1 La ConfigMap
+Spring Boot lit les variables d'environnement SPRING_* et les convertit en propriétés (SPRING_DATASOURCE_URL devient
+spring.datasource.url). L'hôte de la base est le nom du Service : mysql.
+
+📄 backend/configmap.yaml
+apiVersion: v1
+
+kind: ConfigMap
+
+metadata:
+
+name: backend-config
+
+namespace: devops
+
+data:
+
+SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/appdb?useSSL=false&allowPublicKeyRetrieval=true&serverT
+SPRING_JPA_HIBERNATE_DDL_AUTO: "update"
+
+4.2 Le Deployment
+Points à noter : un initContainer attend que MySQL réponde avant de démarrer Spring ; l'URL vient de la ConfigMap
+(envFrom) tandis que l'utilisateur et le mot de passe viennent du Secret (secretKeyRef) ; la readinessProbe retire du
+Service un Pod qui n'est pas prêt.
+
+📄 backend/deployment.yaml
+apiVersion: apps/v1
+
+kind: Deployment
+
+metadata:
+
+name: spring-backend
+
+namespace: devops
+
+labels:
+
+app: spring-backend
+
+spec:
+
+replicas: 2
+
+
+selector:
+
+matchLabels:
+
+app: spring-backend
+
+template:
+
+metadata:
+
+labels:
+
+app: spring-backend
+
+spec:
+
+initContainers:
+
+- name: wait-for-mysql
+
+image: busybox:1.36
+
+command: ["sh", "-c", "until nc -z mysql 3306; do echo 'en attente de mysql...'; sleep 3; done"
+containers:
+
+- name: spring-backend
+
+image: spring-backend:1.0
+
+imagePullPolicy: IfNotPresent
+
+ports:
+
+- containerPort: 8080
+
+envFrom:
+
+- configMapRef:
+
+name: backend-config
+
+env:
+
+- name: SPRING_DATASOURCE_USERNAME
+
+valueFrom:
+
+secretKeyRef:
+
+name: mysql-secret
+
+key: MYSQL_USER
+
+- name: SPRING_DATASOURCE_PASSWORD
+
+valueFrom:
+
+secretKeyRef:
+
+name: mysql-secret
+
+key: MYSQL_PASSWORD
+
+readinessProbe:
+
+tcpSocket:
+
+port: 8080
+
+initialDelaySeconds: 30
+
+periodSeconds: 10
+
+4.3 Le Service
+Le navigateur doit pouvoir joindre l'API : le Service est de type NodePort, avec le port 30081.
+
+📄 backend/service.yaml
+apiVersion: v1
+
+kind: Service
+
+metadata:
+
+name: spring-backend
+
+namespace: devops
+
+spec:
+
+type: NodePort
+
+selector:
+
+app: spring-backend
+
+ports:
+
+- port: 8080
+
+targetPort: 8080
+
+nodePort: 30081
+
+Dans un second terminal, suivez le démarrage des Pods :
+kubectl get pods -w -n devops
+
+Dans le premier terminal :
+kubectl apply -f backend/
+
+kubectl rollout status deployment/spring-backend -n devops
+
+kubectl get pods,endpoints -n devops
+
+Ce que vous voyez : les Pods spring-backend passent par Init:0/1, PodInitializing, puis Running avec
+READY 0/1 pendant l'initialisation de Spring et enfin 1/1. Quand les deux sont prêts, le Service spring-backend a 2
+endpoints. Arrêtez le -w avec Ctrl+C.
+
+Consultez les journaux et vérifiez la connexion à la base :
+kubectl logs deployment/spring-backend -n devops --tail=20
+
+Résultat attendu : la ligne indiquant le démarrage de l'application Spring (Started ... Application in ...
+seconds), sans erreur de connexion JDBC.
+Testez l'API depuis votre machine (adaptez l'URL à un endpoint réel de votre API) :
+Docker Desktop : le NodePort est joignable sur localhost.
+curl http://localhost:30081/api/<votre-endpoint>
+
+Minikube, kind ou autre : utilisez une redirection de port en gardant le même port local, puis lancez le curl ci-dessus dans
+un autre terminal.
+kubectl port-forward service/spring-backend 30081:8080 -n devops
+
+À retenir : l'initContainer résout un problème classique : sans lui, Spring démarre avant MySQL, échoue à se connecter
+et redémarre en boucle (CrashLoopBackOff). Arrêtez le port-forward avec Ctrl+C.
+
+Partie 5 : Le frontend Angular
+Le frontend est un seul Deployment : le conteneur exécute ng serve. Aucune ConfigMap supplémentaire n'est nécessaire,
+car l'adresse de l'API est intégrée dans l'application Angular lors de la construction de l'image (hypothèse 2).
+
+5.1 Le Deployment
+Le démarrage de ng serve compile l'application : la readinessProbe attend donc plus longtemps avant de déclarer le Pod
+prêt.
+
+📄 frontend/deployment.yaml
+apiVersion: apps/v1
+
+kind: Deployment
+
+metadata:
+
+name: frontend
+
+namespace: devops
+
+labels:
+
+app: frontend
+
+spec:
+
+replicas: 2
+
+selector:
+
+matchLabels:
+
+app: frontend
+
+template:
+
+metadata:
+
+labels:
+
+app: frontend
+
+spec:
+
+containers:
+
+- name: frontend
+
+image: angular-frontend:1.0
+
+imagePullPolicy: IfNotPresent
+
+ports:
+
+- containerPort: 4200
+
+readinessProbe:
+
+httpGet:
+
+path: /
+
+port: 4200
+
+initialDelaySeconds: 30
+
+periodSeconds: 10
+
+failureThreshold: 12
+
+5 2 Le Service NodePort
+
+5.2 Le Service NodePort
+Le port 30080 est fixé (plage autorisée : 30000 à 32767). Le Service redirige vers le port 4200 des Pods.
+
+📄 frontend/service.yaml
+apiVersion: v1
+
+kind: Service
+
+metadata:
+
+name: frontend
+
+namespace: devops
+
+spec:
+
+type: NodePort
+
+selector:
+
+app: frontend
+
+ports:
+
+- port: 4200
+
+targetPort: 4200
+
+nodePort: 30080
+
+kubectl apply -f frontend/
+
+kubectl rollout status deployment/frontend -n devops
+
+kubectl get all -n devops
+
+Résultat attendu : 2 Pods frontend en 1/1 Running (compter jusqu'à 1 minute), 2 Pods spring-backend, 1 Pod
+mysql, et trois Services : mysql (ClusterIP), spring-backend (8080:30081/TCP) et frontend (4200:30080/TCP).
+
+📸 Capture n°2 pour le rendu : kubectl get all -n devops montrant tous les Pods Running et les trois
+Services.
+
+Consultez les journaux du frontend :
+kubectl logs deployment/frontend -n devops --tail=15
+
+Ce que vous voyez : les messages de compilation d'Angular et l'indication que le serveur de développement écoute sur
+le port 4200.
+
+5.3 Tester l'application complète
+Docker Desktop : ouvrez http://localhost:30080 dans votre navigateur.
+Minikube, kind ou autre : ouvrez deux terminaux et lancez une redirection de port dans chacun. Les ports locaux restent
+30080 et 30081, afin que l'URL de l'API intégrée dans Angular reste valable.
+kubectl port-forward service/frontend 30080:4200 -n devops
+
+kubectl port-forward service/spring-backend 30081:8080 -n devops
+
+Puis ouvrez http://localhost:30080.
+Résultat attendu : l'interface Angular s'affiche et les données issues de l'API (donc de MySQL) apparaissent. Créez ou
+modifiez un enregistrement depuis l'interface pour valider toute la chaîne.
+
+📸 Capture n°3 pour le rendu : l'application Angular dans le navigateur, avec des données affichées et l'adresse
+localhost:30080 visible dans la barre d'adresse.
+Pour voir quel Pod reçoit les requêtes :
+kubectl logs deployment/spring-backend -n devops --tail=10
+
+À retenir : seule la base de données est restée interne au cluster : le navigateur communique directement avec le
+frontend (30080) et avec l'API (30081). Les Pods Spring communiquent avec MySQL par le nom du Service mysql.
+
+Partie 6 : Observer ce que Kubernetes a créé
+6.1 Vue d'ensemble
+kubectl get all,configmap,secret,pvc -n devops
+
+kubectl get pv
+
+6.2 La configuration injectée dans les Pods
+kubectl exec deployment/spring-backend -n devops -- env | grep SPRING_
+
+Ce que vous voyez : les variables SPRING_DATASOURCE_URL, SPRING_DATASOURCE_USERNAME, etc. venant de la
+ConfigMap et du Secret.
+
+6.3 Le Secret est encodé, pas chiffré
+kubectl get secret mysql-secret -n devops -o yaml
+
+kubectl get secret mysql-secret -n devops -o jsonpath='{.data.MYSQL_PASSWORD}' | base64 -d
+
+Ce que vous voyez : le premier affichage montre les valeurs en base64 (la section stringData a disparu), et la
+seconde commande les décode en clair.
+
+📸 Capture n°4 pour le rendu : la commande de décodage du mot de passe (base64 -d) et son résultat.
+À retenir : base64 n'est pas du chiffrement : toute personne qui peut lire le Secret peut le décoder. Les droits d'accès
+(RBAC) sont la vraie protection.
+
+6.4 Le DNS interne entre Services
+kubectl exec deployment/spring-backend -n devops -- getent hosts mysql
+
+kubectl get svc mysql -n devops
+
+Ce que vous voyez : le nom mysql se résout vers la CLUSTER-IP du Service. C'est ce qui permet à Spring de joindre
+MySQL par son nom, sans connaître d'adresse IP de Pod.
+
+6.5 Le lien PVC et PV
+kubectl describe pvc mysql-pvc -n devops
+
+kubectl describe deployment mysql -n devops | grep -A3 Mounts
+
+Partie 7 : Tester la persistance des données
+Créez une table et une ligne directement dans MySQL :
+kubectl exec deployment/mysql -n devops -- sh -c 'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" appdb -e "CRE
+
+Dans un second terminal, suivez les Pods :
+kubectl get pods -w -n devops
+
+Dans le premier terminal, supprimez le Pod MySQL :
+kubectl delete pod -l app=mysql -n devops
+
+kubectl rollout status deployment/mysql -n devops
+
+Ce que vous voyez : le Pod est supprimé et un nouveau Pod MySQL, avec un nom différent, est recréé par le
+
+ReplicaSet. Il redevient 1/1 après environ une minute.
+Vérifiez que les données sont toujours là :
+kubectl exec deployment/mysql -n devops -- sh -c 'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" appdb -e "SEL
+
+Résultat attendu : la ligne 1 | avant la suppression du pod est toujours présente.
+
+📸 Capture n°5 pour le rendu : le SELECT après suppression du Pod MySQL, avec la ligne toujours présente, ainsi que
+kubectl get pods -n devops montrant le Pod MySQL recréé (nom différent, colonne AGE récente).
+
+À retenir : le Pod est éphémère, mais les données vivent dans le volume, qui est indépendant du Pod. Le nouveau Pod
+remonte le même PVC. Vos autres données (celles de l'application) ont aussi survécu : rechargez l'interface Angular pour
+le constater.
+
+Partie 8 : Modifier une configuration et la recharger
+Vous allez activer l'affichage des requêtes SQL dans Spring. Ajoutez la ligne suivante dans la ConfigMap du backend :
+
+📄 backend/configmap.yaml (ajouter une ligne dans data)
+data:
+
+SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/appdb?useSSL=false&allowPublicKeyRetrieval=true&serverT
+SPRING_JPA_HIBERNATE_DDL_AUTO: "update"
+
+SPRING_JPA_SHOW_SQL: "true"
+
+kubectl apply -f backend/configmap.yaml
+
+kubectl exec deployment/spring-backend -n devops -- env | grep SHOW_SQL
+
+Ce que vous voyez : la commande grep ne retourne rien : la ConfigMap est modifiée, mais les Pods déjà démarrés
+conservent leurs anciennes variables d'environnement.
+Forcez un redémarrage progressif des Pods :
+kubectl rollout restart deployment/spring-backend -n devops
+
+kubectl rollout status deployment/spring-backend -n devops
+
+kubectl exec deployment/spring-backend -n devops -- env | grep SHOW_SQL
+
+Résultat attendu : SPRING_JPA_SHOW_SQL=true apparaît. Après un appel à l'API depuis l'interface, les logs de Spring
+(kubectl logs deployment/spring-backend -n devops) affichent les requêtes SQL.
+
+📸 Capture n°6 pour le rendu : la commande env | grep SHOW_SQL avant (aucun résultat) et après le rollout
+restart (valeur true).
+
+À retenir : avec rollout restart, les Pods sont remplacés un par un (RollingUpdate) : l'application reste
+disponible pendant la mise à jour, car le second Pod continue de répondre.
+
+Partie 9 : Nettoyage
+kubectl delete namespace devops
+
+kubectl get pv
+
+Ce que vous voyez : la suppression du namespace efface le Deployment, les Services, les ConfigMaps, le Secret et le
+PVC. Le PV, lui, n'appartient à aucun namespace : il reste, avec le statut Released, car sa politique de rétention est
+Retain.
+
+Supprimez le PV :
+kubectl delete pv mysql-pv
+
+Données sur le nœud : le dossier /mnt/data/mysql existe toujours sur le nœud, avec les données MySQL. Avec
+Minikube, effacez-le avec minikube ssh "sudo rm -rf /mnt/data/mysql". Si vous redéployez l'atelier sans
+l'effacer, MySQL réutilise l'ancienne base et ignore les nouveaux mots de passe du Secret.
+
+À retenir : vous pouvez désormais recréer tout l'environnement en quelques commandes : kubectl apply -f
+namespace.yaml, puis kubectl apply -f mysql/, backend/, frontend/. C'est l'intérêt de l'infrastructure décrite
+en fichiers.
+
+Partie 10 : Rendu
+À déposer sur Blackboard avant la date limite, en deux fichiers (tentative unique). Gardez vos manifestes et vos captures
+jusqu'à la remise de vos notes.
+
+Livrable 1 : l'archive des manifestes
+Une archive nom-prenom-atelier2.zip contenant le dossier k8s-app/ complet (namespace, mysql/, backend/,
+frontend/) et une copie des deux Dockerfiles. Vos fichiers doivent correspondre à ce que vous avez réellement appliqué.
+zip -r nom-prenom-atelier2.zip k8s-app
+
+Sous Windows, faites un clic droit sur le dossier puis « Compresser ».
+
+Livrable 2 : le rapport PDF
+Un document nom-prenom-atelier2.pdf contenant les six captures d'écran, chacune avec une légende d'une ligne,
+suivies de vos réponses aux observations. Chaque capture doit montrer votre nom : exécutez par exemple echo "Prénom
+Nom" juste avant la commande capturée, ou utilisez une invite de terminal contenant votre nom.
+N°
+
+Ce que la capture doit montrer
+
+Partie
+
+1
+
+kubectl get pv,pvc -n devops : PV et PVC au statut Bound
+
+3
+
+2
+
+kubectl get all -n devops : tous les Pods Running et les 3 Services
+
+5
+
+3
+
+L'application Angular dans le navigateur, avec des données affichées
+
+5
+
+4
+
+Le mot de passe du Secret décodé avec base64 -d
+
+6
+
+5
+
+Les données MySQL retrouvées après suppression du Pod, et le Pod recréé
+
+7
+
+6
+
+La variable SPRING_JPA_SHOW_SQL avant et après rollout restart
+
+8
+
+Observations à rédiger
+Répondez à chaque point en 3 à 5 lignes, avec vos propres mots, en vous appuyant sur ce que vous avez observé.
+1. Quelle est la différence entre une ConfigMap et un Secret ? Pourquoi les identifiants MySQL sont-ils dans un Secret, et
+pourquoi n'est-ce pas suffisant pour les protéger totalement ?
+2. Quel est le rôle du PV et du PVC ? Pourquoi le PVC appartient-il à un namespace alors que le PV n'en a pas ?
+3. Pourquoi Spring utilise-t-il mysql comme nom d'hôte dans l'URL JDBC, et qui permet de le résoudre ?
+4. Que s'est-il passé lorsque vous avez supprimé le Pod MySQL ? Pourquoi les données ont-elles survécu, et pourquoi la
+stratégie Recreate a-t-elle été choisie ?
+5. Pourquoi a-t-il fallu un rollout restart après la modification de la ConfigMap ? Pourquoi les Pods ne sont-ils pas tous
+arrêtés en même temps pendant ce redémarrage ?
+
+Grille d'évaluation (sur 20)
+Critère
+
+Points
+
+Manifestes complets, valides et conformes à l'énoncé (archive)
+
+6
+
+Application fonctionnelle de bout en bout (captures 2 et 3)
+
+4
+
+Application fonctionnelle de bout en bout (captures 2 et 3)
+
+4
+
+Persistance démontrée (captures 1 et 5)
+
+3
+
+Gestion de la configuration et des secrets (captures 4 et 6)
+
+2
+
+Qualité des observations
+
+3
+
+Clarté du rapport, légendes et nom visible sur les captures
+
+2
+
+Aide-mémoire des commandes vues
+Commande
+
+Rôle
+
+kubectl apply -f <fichier|dossier>
+
+Créer ou mettre à jour des ressources depuis des manifestes
+
+kubectl get all,cm,secret,pvc -n devops
+
+Vue d'ensemble d'un namespace
+
+kubectl get pv
+
+Lister les volumes persistants (hors namespace)
+
+kubectl describe <ressource> <nom> -n devops
+
+Détails et événements
+
+kubectl logs deployment/<nom> -n devops
+
+Journaux d'un Pod du Deployment
+
+kubectl exec deployment/<nom> -n devops -- <cmd>
+
+Exécuter une commande dans un conteneur
+
+kubectl rollout status | restart deployment/<nom>
+
+Suivre ou relancer un déploiement
+
+kubectl port-forward service/<nom> <local>:<port>
+
+Accéder à un Service depuis sa machine
+
+kubectl get pods -w
+
+Suivre les changements en direct
+
+kubectl delete namespace devops
+
+Supprimer toutes les ressources du namespace
+
+Dépannage rapide
+Problème
+
+Piste de solution
+
+ErrImagePull / ImagePullBackOff sur
+backend ou frontend
+
+L'image n'est pas disponible dans le cluster : refaire l'étape 1.4 (minikube
+image load ou kind load) et vérifier le nom et le tag
+
+PVC en Pending
+
+kubectl describe pvc mysql-pvc -n devops : vérifier que
+storageClassName: manual, la taille et le mode d'accès sont identiques
+dans le PV et le PVC
+
+Pods backend bloqués en Init:0/1
+
+MySQL n'est pas encore prêt : kubectl get pods -n devops puis
+kubectl logs deployment/mysql -n devops
+
+Backend en CrashLoopBackOff
+
+kubectl logs <pod> -n devops : vérifier l'URL JDBC, l'utilisateur et le mot
+de passe, et que le nom de base est bien appdb
+
+Access denied après modification du
+Secret
+
+La base a déjà été initialisée avec les anciens identifiants : supprimer le
+namespace, le PV et le dossier /mnt/data/mysql, puis redéployer
+
+Interface Angular affichée mais sans données
+(erreur réseau ou CORS dans la console du
+navigateur)
+
+Vérifier que le NodePort 30081 (ou le port-forward) est actif, que l'URL de l'API
+dans Angular est http://localhost:30081/api et que Spring autorise
+l'origine http://localhost:30080
+
+Les appels de l'interface vont vers une
+mauvaise adresse
+
+L'adresse de l'API est intégrée à la construction : corriger l'environnement
+Angular, reconstruire l'image, la recharger dans le cluster puis kubectl
+rollout restart deployment/frontend -n devops
+
+Message « Blocked request. This host is not
+allowed » ou « Invalid Host header »
+
+Accéder par localhost. Sinon, ajouter l'option --allowed-hosts all
+(Angular 18 et plus) ou --disable-host-check (versions plus anciennes) à
+la commande du Dockerfile
+
+Pod frontend redémarre ou reste 0/1
+
+ng serve consomme beaucoup de mémoire : vérifier avec kubectl
+describe pod (motif OOMKilled) et augmenter la mémoire allouée à Docker
+ou Minikube
+
+No resources found in default
+namespace
+
+Vous avez oublié -n devops
+
+
