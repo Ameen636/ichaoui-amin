@@ -1,2 +1,5 @@
 ngrok
 jenkins-cli.jar
+
+kubectl
+minikube-linux-amd64
