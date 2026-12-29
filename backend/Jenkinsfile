@@ -119,12 +119,6 @@ pipeline {
                       -t "${DOCKER_NAMESPACE}/backend-app:latest" \
                       "${BACKEND_DIR}"
 
-                    echo "== Building frontend image =="
-                    docker build \
-                      -t frontend-app:latest \
-                      -t "${DOCKER_NAMESPACE}/frontend-app:latest" \
-                      "${FRONTEND_DIR}"
-
                     echo "== Building database image =="
                     docker build \
                       -t database:latest \
@@ -165,7 +159,6 @@ pipeline {
 
                         push_with_retry "${DOCKER_NAMESPACE}/database:latest"
                         push_with_retry "${DOCKER_NAMESPACE}/backend-app:latest"
-                        push_with_retry "${DOCKER_NAMESPACE}/frontend-app:latest"
                     '''
                 }
             }
@@ -179,29 +172,24 @@ pipeline {
                     kubectl version --client
                     minikube status
 
-                    echo "== Building images for K8s manifests =="
+                    echo "== Building backend image for K8s manifest =="
                     docker build -t spring-backend:1.0 -f k8s-app/Dockerfile.backend backend
-                    docker build -t angular-frontend:1.0 -f k8s-app/Dockerfile.frontend frontend
 
-                    echo "== Loading images into Minikube =="
+                    echo "== Loading image into Minikube =="
                     minikube image load spring-backend:1.0
-                    minikube image load angular-frontend:1.0
                     # mysql:8.0 and busybox:1.36 must already be loaded in Minikube
 
-                    echo "== Applying manifests =="
+                    echo "== Applying backend + mysql manifests =="
                     kubectl apply -f k8s-app/namespace.yaml
                     kubectl apply -f k8s-app/mysql/
                     kubectl apply -f k8s-app/backend/
-                    kubectl apply -f k8s-app/frontend/
 
                     echo "== Waiting for rollout =="
                     kubectl rollout status deployment/mysql -n devops --timeout=300s
                     kubectl rollout status deployment/spring-backend -n devops --timeout=300s
-                    kubectl rollout status deployment/frontend -n devops --timeout=300s
 
                     echo "== Cluster state =="
-                    kubectl get all -n devops
-                    kubectl get pv,pvc -n devops
+                    kubectl get pods,svc -n devops -l 'app in (mysql,spring-backend)'
                 '''
             }
         }

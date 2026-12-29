@@ -19,6 +19,9 @@ pipeline {
         CI = 'true'
         NPM_CONFIG_FUND = 'false'
         NPM_CONFIG_AUDIT = 'false'
+
+        DOCKER_CREDENTIALS_ID = '510efe4e-d4c0-4807-9359-ef529688cfd3'
+        DOCKER_NAMESPACE = 'ameen636'
     }
 
     stages {
@@ -37,8 +40,8 @@ pipeline {
                         node -v
                         echo "== npm =="
                         npm -v
-                        echo "== Angular CLI (local) =="
-                        npx --no-install ng version || ./node_modules/.bin/ng version || true
+                        echo "== Docker =="
+                        docker version --format '{{.Server.Version}}'
                     '''
                 }
             }
@@ -71,6 +74,67 @@ pipeline {
             }
         }
 
+        stage('Docker Build & Push') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: env.DOCKER_CREDENTIALS_ID,
+                    usernameVariable: 'DOCKER_USERNAME',
+                    passwordVariable: 'DOCKER_PASSWORD'
+                )]) {
+                    sh '''
+                        set -e
+                        echo "== Building frontend image =="
+                        docker build \
+                          -t frontend-app:latest \
+                          -t "${DOCKER_NAMESPACE}/frontend-app:latest" \
+                          "${FRONTEND_DIR}"
+
+                        DOCKER_LOGIN_USERNAME=$(printf '%s' "$DOCKER_USERNAME" | tr '[:upper:]' '[:lower:]')
+                        printf '%s' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_LOGIN_USERNAME" --password-stdin
+
+                        for attempt in 1 2 3 4 5; do
+                            echo "== Pushing ${DOCKER_NAMESPACE}/frontend-app:latest (attempt ${attempt}/5) =="
+                            if docker push "${DOCKER_NAMESPACE}/frontend-app:latest"; then
+                                break
+                            fi
+                            if [ "$attempt" = "5" ]; then
+                                echo "Push failed after 5 attempts"
+                                exit 1
+                            fi
+                            echo "Push failed; retrying in 10s..."
+                            sleep 10
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                sh '''
+                    set -e
+                    echo "== Kubernetes deploy (Minikube) =="
+                    kubectl version --client
+                    minikube status
+
+                    echo "== Building frontend image for K8s manifest =="
+                    docker build -t angular-frontend:1.0 -f k8s-app/Dockerfile.frontend frontend
+
+                    echo "== Loading image into Minikube =="
+                    minikube image load angular-frontend:1.0
+
+                    echo "== Applying frontend manifest =="
+                    kubectl apply -f k8s-app/namespace.yaml
+                    kubectl apply -f k8s-app/frontend/
+
+                    echo "== Waiting for rollout =="
+                    kubectl rollout status deployment/frontend -n devops --timeout=300s
+
+                    kubectl get pods,svc -n devops -l app=frontend
+                '''
+            }
+        }
+
         stage('Archive Artifacts') {
             steps {
                 dir(env.FRONTEND_DIR) {
@@ -82,12 +146,13 @@ pipeline {
 
     post {
         success {
-            echo 'Frontend pipeline completed successfully.'
+            echo 'Frontend CI/CD pipeline completed successfully.'
         }
         failure {
             echo 'Frontend pipeline failed. Check stage logs for details.'
         }
         always {
+            sh 'docker logout >/dev/null 2>&1 || true'
             cleanWs(cleanWhenNotBuilt: false, deleteDirs: true, disableDeferredWipeout: true)
         }
     }
