@@ -171,119 +171,51 @@ pipeline {
             }
         }
 
-        stage('Deploy MySQL') {
+        stage('Deploy to Kubernetes') {
             steps {
                 sh '''
                     set -e
-                    docker network inspect "${DOCKER_NETWORK}" >/dev/null 2>&1 || docker network create "${DOCKER_NETWORK}"
+                    echo "== Kubernetes deploy (Minikube) =="
+                    kubectl version --client
+                    minikube status
 
-                    echo "== Removing previous MySQL container =="
-                    docker rm -f mysql 2>/dev/null || true
+                    echo "== Building images for K8s manifests =="
+                    docker build -t spring-backend:1.0 -f k8s-app/Dockerfile.backend backend
+                    docker build -t angular-frontend:1.0 -f k8s-app/Dockerfile.frontend frontend
 
-                    echo "== Starting MySQL from locally built image =="
-                    # The image was built and pushed in earlier stages; deploying the
-                    # local tag avoids a redundant registry pull on every build.
-                    # The host already has a MySQL service on 127.0.0.1:3306, so bind
-                    # the container to the alternate loopback address on the same port.
-                    docker run -d \
-                      --name mysql \
-                      --network "${DOCKER_NETWORK}" \
-                      -p 127.0.0.2:3306:3306 \
-                      -e MYSQL_ROOT_PASSWORD=root \
-                      -e MYSQL_DATABASE=test_db \
-                      database:latest
+                    echo "== Loading images into Minikube =="
+                    minikube image load spring-backend:1.0
+                    minikube image load angular-frontend:1.0
+                    # mysql:8.0 and busybox:1.36 must already be loaded in Minikube
 
-                    echo "== Waiting for MySQL readiness =="
-                    for i in $(seq 1 60); do
-                      if docker exec mysql mysqladmin ping -h 127.0.0.1 -uroot -proot --silent 2>/dev/null; then
-                        echo "MySQL is ready"
-                        exit 0
-                      fi
-                      sleep 2
-                    done
+                    echo "== Applying manifests =="
+                    kubectl apply -f k8s-app/namespace.yaml
+                    kubectl apply -f k8s-app/mysql/
+                    kubectl apply -f k8s-app/backend/
+                    kubectl apply -f k8s-app/frontend/
 
-                    echo "MySQL did not become ready"
-                    docker logs mysql
-                    exit 1
+                    echo "== Waiting for rollout =="
+                    kubectl rollout status deployment/mysql -n devops --timeout=300s
+                    kubectl rollout status deployment/spring-backend -n devops --timeout=300s
+                    kubectl rollout status deployment/frontend -n devops --timeout=300s
+
+                    echo "== Cluster state =="
+                    kubectl get all -n devops
+                    kubectl get pv,pvc -n devops
                 '''
             }
         }
 
-        stage('Deploy Backend') {
+        stage('Verify Kubernetes Deployment') {
             steps {
                 sh '''
                     set -e
-                    echo "== Removing previous backend container =="
-                    docker rm -f backend-app 2>/dev/null || true
-
-                    echo "== Starting backend from locally built image =="
-                    docker run -d \
-                      --name backend-app \
-                      --network "${DOCKER_NETWORK}" \
-                      -p 8081:8080 \
-                      -e SPRING_DATASOURCE_URL="jdbc:mysql://mysql:3306/test_db?createDatabaseIfNotExist=true" \
-                      -e SPRING_DATASOURCE_USERNAME=root \
-                      -e SPRING_DATASOURCE_PASSWORD=root \
-                      backend-app:latest
-
-                    echo "== Waiting for Spring Boot startup =="
-                    for i in $(seq 1 60); do
-                      if docker logs backend-app 2>&1 | grep -q "Started BackendApplication"; then
-                        echo "Backend application started"
-                        exit 0
-                      fi
-                      sleep 2
-                    done
-
-                    echo "Backend did not start"
-                    docker logs backend-app
-                    exit 1
-                '''
-            }
-        }
-
-        stage('Deploy Frontend') {
-            steps {
-                sh '''
-                    set -e
-                    echo "== Removing previous frontend container =="
-                    docker rm -f frontend-app 2>/dev/null || true
-
-                    echo "== Starting frontend from locally built image =="
-                    docker run -d \
-                      --name frontend-app \
-                      --network "${DOCKER_NETWORK}" \
-                      -p 4200:80 \
-                      frontend-app:latest
-
-                    echo "== Waiting for nginx =="
-                    for i in $(seq 1 30); do
-                      if docker exec frontend-app wget -qO- http://127.0.0.1 >/dev/null 2>&1; then
-                        echo "Frontend is serving requests"
-                        exit 0
-                      fi
-                      sleep 2
-                    done
-
-                    echo "Frontend did not become ready"
-                    docker logs frontend-app
-                    exit 1
-                '''
-            }
-        }
-
-        stage('Verify Deployment') {
-            steps {
-                sh '''
-                    set -e
-                    echo "== docker ps =="
-                    docker ps
-
-                    echo "== backend logs =="
-                    docker logs --tail 80 backend-app
-
-                    echo "== frontend logs =="
-                    docker logs --tail 40 frontend-app
+                    echo "== Pods / Services =="
+                    kubectl get all -n devops -o wide
+                    echo "== PV/PVC =="
+                    kubectl get pv,pvc -n devops
+                    echo "== Backend smoke test =="
+                    kubectl run curl-check --rm -i --restart=Never --image=busybox:1.36 -n devops -- wget -qO- http://spring-backend:8080/entreprise/all || true
                 '''
             }
         }
@@ -291,7 +223,7 @@ pipeline {
 
     post {
         success {
-            echo 'CD pipeline completed successfully: images pushed and containers running.'
+            echo 'CD pipeline completed successfully: images pushed and deployed to Kubernetes.'
         }
         failure {
             echo 'CD pipeline failed. Check the failing stage above.'
