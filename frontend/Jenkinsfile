@@ -114,8 +114,10 @@ pipeline {
                 sh '''
                     set -e
                     echo "== Kubernetes deploy (Minikube) =="
+                    export MINIKUBE_HOME=/home/ameen/.minikube
+                    export KUBECONFIG=/var/lib/jenkins/.kube/config
                     kubectl version --client
-                    minikube status
+                    kubectl cluster-info
 
                     echo "== Building frontend image for K8s manifest =="
                     docker build -t angular-frontend:1.0 -f k8s-app/Dockerfile.frontend frontend

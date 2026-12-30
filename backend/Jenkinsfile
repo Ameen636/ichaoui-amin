@@ -11,7 +11,7 @@ pipeline {
     environment {
         BACKEND_DIR = 'backend/backend'
         FRONTEND_DIR = 'frontend'
-        MAVEN_CLI_OPTS = '-B -ntp'
+        MAVEN_CLI_OPTS = '-B -ntp -DargLine=-Xmx512m'
 
         // Docker Hub credential created in Jenkins (username/password or token).
         DOCKER_CREDENTIALS_ID = '510efe4e-d4c0-4807-9359-ef529688cfd3'
@@ -169,8 +169,10 @@ pipeline {
                 sh '''
                     set -e
                     echo "== Kubernetes deploy (Minikube) =="
+                    export MINIKUBE_HOME=/home/ameen/.minikube
+                    export KUBECONFIG=/var/lib/jenkins/.kube/config
                     kubectl version --client
-                    minikube status
+                    kubectl cluster-info
 
                     echo "== Building backend image for K8s manifest =="
                     docker build -t spring-backend:1.0 -f k8s-app/Dockerfile.backend backend
